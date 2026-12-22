@@ -1,8 +1,9 @@
 import json
 from pathlib import Path
 
-from flask import Flask, Blueprint, jsonify, request
+from flask import Flask, Blueprint, jsonify, request, g
 from flasgger import Swagger
+from threading import Lock
 import hashlib
 import re
 
@@ -13,16 +14,68 @@ swagger = Swagger(app)
 main = Blueprint("main", __name__)
 
 DATA_FILE = Path(__file__).with_name("data.json")
-VERIFY_TOKEN = "TUSUR-KARTASHOV-20261215-0E124160"
+VERIFY_TOKEN = "TUSUR-KARTASHOV-20261220-1B3F466E"
+DATA_LOCK = Lock()
 
+class DataStorageError(Exception):
+    pass
+
+@app.errorhandler(DataStorageError)
+def handle_storage_error(error):
+    app.logger.error("Ошибка хранилища: %s", error)
+    return jsonify({"error": str(error)}), 503
+
+@app.before_request
+def lock_data():
+    if request.path.startswith("/competitions"):
+        DATA_LOCK.acquire()
+        g.data_lock_held = True
+
+@app.teardown_request
+def unlock_data(error):
+    if g.pop("data_lock_held", False):
+        DATA_LOCK.release()
 
 def load_competitions() -> list[dict]:
-    with DATA_FILE.open(encoding="utf-8") as file:
-        return json.load(file)
+    try:
+        with DATA_FILE.open(encoding="utf-8") as file:
+            competitions = json.load(file)
+    except FileNotFoundError as error:
+        raise DataStorageError("Файл data.json не найден") from error
+    except (OSError, ValueError) as error:
+        raise DataStorageError(
+            "Не удалось прочитать data.json: "
+            "файл недоступен или повреждён"
+        ) from error
+
+    if not isinstance(competitions, list) or any(
+        not isinstance(item, dict) for item in competitions
+    ):
+        raise DataStorageError("В data.json должен быть список объектов")
+
+    return competitions
 
 def save_competitions(competitions: list[dict]) -> None:
-    with DATA_FILE.open(mode="w", encoding="utf-8") as file:
-        json.dump(competitions, file, ensure_ascii=False, indent=4)
+    temporary_path = DATA_FILE.with_suffix(".tmp")
+
+    try:
+        text = json.dumps(
+            competitions,
+            ensure_ascii=False,
+            indent=4,
+            allow_nan=False,
+        )
+        temporary_path.write_text(text, encoding="utf-8")
+        temporary_path.replace(DATA_FILE)
+    except (OSError, TypeError, ValueError) as error:
+        raise DataStorageError(
+            "Не удалось сохранить data.json"
+        ) from error
+    finally:
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 def load_active_competitions() -> list[dict]:
     return [
@@ -87,6 +140,12 @@ def get_competitions():
         if sort_field not in allowed_fields:
             return jsonify({"error": "Неизвестное поле сортировки"}), 400
 
+        for competition in competitions:
+            if sort_field not in competition:
+                raise DataStorageError(
+                    f"В записи data.json отсутствует поле: {sort_field}"
+                )
+
         competitions = sorted(
             competitions,
             key=lambda competition: competition[sort_field]
@@ -140,6 +199,11 @@ def get_statistics():
         values = []
 
         for competition in competitions:
+            if field not in competition:
+                raise DataStorageError(
+                    f"В записи data.json отсутствует поле: {field}"
+                )
+
             values.append(competition[field])
 
         if not values:
@@ -211,9 +275,9 @@ def add_competition():
 
     competition = {
         "id": new_id,
-        "name": data["name"],
-        "sport": data["sport"],
-        "city": data["city"],
+        "name": data["name"].strip(),
+        "sport": data["sport"].strip(),
+        "city": data["city"].strip(),
         "year": data["year"],
         "participants": data["participants"],
         "prize_fund": data["prize_fund"]
@@ -335,9 +399,9 @@ def update_competition(competition_id: int):
             and not competition.get("is_deleted", False)
         ):
             competition.update({
-                "name": data["name"],
-                "sport": data["sport"],
-                "city": data["city"],
+                "name": data["name"].strip(),
+                "sport": data["sport"].strip(),
+                "city": data["city"].strip(),
                 "year": data["year"],
                 "participants": data["participants"],
                 "prize_fund": data["prize_fund"]
@@ -356,17 +420,24 @@ def normalize_text(text: str) -> str:
 
 @app.after_request
 def add_verify_hash(response):
+    is_resource_path = (
+        request.path == "/competitions"
+        or re.fullmatch(r"/competitions/\d+", request.path) is not None
+    )
+
     if (
         request.method == "GET"
-        and re.fullmatch(r"/competitions/\d+", request.path)
+        and is_resource_path
         and response.status_code == 200
     ):
         body = response.get_data(as_text=True)
-        normalized = normalize_text(body)
 
-        response.headers["X-Verify-Hash"] = hashlib.sha256(
-            normalized.encode("utf-8")
-        ).hexdigest()
+        if VERIFY_TOKEN in body:
+            normalized = normalize_text(body)
+
+            response.headers["X-Verify-Hash"] = hashlib.sha256(
+                normalized.encode("utf-8")
+            ).hexdigest()
 
     return response
 
