@@ -64,5 +64,14 @@
         "year": 2026,
         "participants": 1,
         "prize_fund": 0
+    },
+    {
+        "city": "Томск",
+        "id": 8,
+        "name": "TUSUR-KARTASHOV-20261220-1B3F466E",
+        "participants": 1,
+        "prize_fund": 0,
+        "sport": "Верификация",
+        "year": 2026
     }
 ]
